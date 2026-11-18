@@ -1,0 +1,8 @@
+# PlatformIO
+.pio/
+.vscode/
+# Credenciales: nunca subir
+secrets.h
+*.pem
+*.key
+*.crt
