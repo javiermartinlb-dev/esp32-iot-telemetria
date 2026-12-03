@@ -5,40 +5,43 @@ Este proyecto implementa una solución de telemetría IoT sobre el microcontrola
 diseñada para capturar la temperatura interna del SoC y transmitirla de forma periódica (cada 4 s)
 hacia dos arquitecturas Cloud diferenciadas:
 
-1. **AWS IoT Core (Producción Cifrada mTLS):** Canal mTLS sobre el puerto 8883 con verificación
-mutua de certificados X.509 (CA Raíz de Amazon, Certificado de Cliente y Clave Privada RSA).
-2. **Amazon EC2 + Mosquitto (Servidor Propietario TLS):** Canal seguro TLS sobre el puerto 8883
-autenticado únicamente mediante el certificado del servidor (`CA_CERT_MOSQUITTO`), sin requerir
-certificados de cliente en la placa.
+1. **AWS IoT Core (servicio gestionado, mTLS):** canal mTLS sobre el puerto 8883 con verificación
+mutua de certificados X.509 (CA raíz de Amazon, certificado de cliente y clave privada RSA).
+2. **Amazon EC2 + Mosquitto (broker propio, TLS):** canal seguro TLS sobre el puerto 8883
+con validación del certificado del servidor mediante la CA propia (`CA_CERT`), sin requerir
+certificados de cliente en la placa. El certificado del servidor incluye la IP elástica de la
+EC2 en su SAN.
 
 ## Mejoras e Implementaciones Destacadas
 
-**1. Control no bloqueante de conexión y envío de mensajes**
+**1. Envío y LED temporizados sin bloquear el bucle**
 
-Tanto la transmisión periódica de paquetes como la verificación pasiva de la pila MQTT se
-gestionan mediante temporizadores no bloqueantes basados en `millis()`. Esto elimina por completo
-el uso de funciones bloqueantes como `delay()`, permitiendo que la rutina `client.loop()` se
-ejecute continuamente para mantener el socket de red activo y prevenir desconexiones por *keep-alive*.
+La transmisión periódica (cada 4 s) y el apagado del LED (a los 100 ms) se controlan con
+temporizadores basados en `millis()` en lugar de `delay()`. Así `client.loop()` se ejecuta
+continuamente, atiende los paquetes entrantes y envía el keep-alive, lo que evita que el broker
+cierre la conexión por inactividad. Solo se usa `delay()` durante el arranque (espera del monitor
+serie y de la conexión Wi-Fi) y en la pausa de 2 s entre reintentos de conexión.
 
-**2. Reconexión automática ante pérdidas de enlace**
+**2. Reconexión automática**
 
-Detección pasiva en el bucle principal que reintenta la asociación con el broker MQTT
-sin bloquear el flujo principal de ejecución ni requerir reinicios por hardware.
+El bucle principal comprueba en cada vuelta `client.connected()`. Si la conexión con el broker
+se ha perdido, la restablece automáticamente, sin reiniciar la placa.
 
-**3. Visualización RGB por entorno (No bloqueante)**
+**3. Indicación del destino con el LED RGB**
 
-Identificación visual en placa del destino de cada transmisión con un pulso luminoso de 100 ms:
-- **Color Aqua (R:0, G:255, B:255):** Transmisión exitosa hacia **AWS IoT Core** (mTLS completo).
-- **Color Naranja (R:255, G:128, B:0):** Transmisión exitosa hacia **Mosquitto en EC2** (TLS cifrado unilateral).
+Cada publicación correcta se indica con un pulso de 100 ms:
+- **Aqua (R:0, G:255, B:255):** publicación en **AWS IoT Core** (mTLS).
+- **Naranja (R:255, G:128, B:0):** publicación en **Mosquitto en EC2** (TLS).
 
-**4. Procesamiento Serverless con AWS Lambda, DynamoDB y Amazon SNS**
+**4. Procesamiento serverless con AWS Lambda, DynamoDB y Amazon SNS**
 
-En el entorno de AWS IoT Core, los mensajes entrantes disparan una Regla de IoT que invoca una
-función **AWS Lambda** de python que realiza las siguientes acciones:
-- **Registro en base de datos :** Almacenamiento automático de la telemetría en la tabla NoSQL **Amazon DynamoDB** (`TelemetriaESP32`).
-- **Alertas a Tiempo Real:** Envío de notificaciones por correo electrónico mediante **Amazon SNS** (`AlertaTemperatura`):
-- *Sobreenfriamiento / Límite Inferior:* Si `temperatura < 36.5 °C`.
-- *Sobrecalentamiento / Límite Superior:* Si `temperatura > 40.0 °C`.
+En AWS IoT Core, una regla de IoT con la sentencia SQL `SELECT *` sobre el topic `esp32/thing`
+invoca por cada mensaje la función **AWS Lambda** `procesamiento_en_lambda` (Python, rol
+`LabRole`), que:
+- **Guarda la lectura** en la tabla NoSQL **Amazon DynamoDB** `TelemetriaESP32`.
+- **Envía alertas por correo** mediante **Amazon SNS** (`AlertaTemperatura`):
+- *Límite inferior:* si `temperatura < 36.5 °C`.
+- *Límite superior:* si `temperatura > 40.0 °C`.
 
 ## Ejemplos de ejecución por el monitor serial
 
@@ -62,54 +65,68 @@ Enviando MQTT PUBLISH a x.x.x.x [esp32/mosquitto] -> {"temperatura": 34.40}
 
 ## Archivos
 
-**`esp32_iot_core.cpp`**: Cliente MQTT mTLS para la integración con AWS IoT Core sobre el SoC ESP32-S3. Este módulo establece una conexión TLS mutuamente autenticada (mTLS) sobre el puerto 8883 hacia AWS IoT Core mediante la cadena completa de certificados X.509 (CA, certificado de cliente y clave privada RSA). La telemetría capturada por el ESP32-S3 y publicada en el tema `esp32/thing` activa una Regla de IoT que invoca una función AWS Lambda (`procesamiento_en_lambda`), encargada de guardar las lecturas en Amazon DynamoDB y gestionar alertas de temperatura vía Amazon SNS.
+**`esp32_iot_core.cpp`**: Cliente MQTT sobre mTLS que publica la temperatura del ESP32-S3 en AWS IoT Core. Establece una conexión TLS con autenticación mutua (mTLS) sobre el puerto 8883 con el endpoint de AWS IoT Core y publica cada 4 s la temperatura interna del SoC en el topic `esp32/thing`, en formato JSON. El ESP32-S3 valida a AWS con `AmazonRootCA1` (`CA_CERT`) y se identifica ante AWS con el certificado (`CLIENT_CERT`) y la clave privada (`CLIENT_KEY`) del Thing. Cada mensaje activa una regla de IoT que invoca la función AWS Lambda `procesamiento_en_lambda`, que guarda la lectura en Amazon DynamoDB y envía alertas de temperatura por Amazon SNS. Cada publicación correcta se indica con un pulso de 100 ms del LED RGB en color aqua. @see esp32_mosquitto.cpp para el entorno equivalente con Mosquitto y TLS.
 
-**`esp32_mosquitto.cpp`**: Cliente MQTT TLS para la integración con broker Mosquitto en Amazon EC2. Este módulo establece un canal seguro cifrado TLS sobre el puerto 8883 contra un broker Mosquitto alojado en una instancia EC2 de AWS. A diferencia de la autenticación mutua (mTLS) empleada en AWS IoT Core, esta implementación realiza cifrado y verificación unilateral del servidor mediante el certificado de Autoridad Certificadora (`CA_CERT`), prescindiendo del envío de certificados de cliente desde el ESP32-S3.
+**`esp32_mosquitto.cpp`**: Cliente MQTT sobre TLS que publica la temperatura del ESP32-S3 en un broker Mosquitto en Amazon EC2. Establece un canal TLS sobre el puerto 8883 con el broker Mosquitto alojado en una instancia EC2 y publica cada 4 s la temperatura interna del SoC en el topic `esp32/mosquitto`, en formato JSON. La seguridad es TLS con autenticación del servidor: el ESP32-S3 valida el certificado del broker con la CA propia (`CA_CERT`) y todo el tráfico MQTT viaja cifrado. A diferencia del entorno de AWS IoT Core (mTLS), la placa no presenta certificado de cliente. Cada publicación correcta se indica con un pulso de 100 ms del LED RGB en color naranja. > **Nota:** Para que la validación del servidor funcione, el certificado `server.crt` de Mosquitto debe incluir la IP elástica de la EC2 (`x.x.x.x`) en su extensión Subject Alternative Name (SAN). @see esp32_iot_core.cpp para el entorno equivalente con AWS IoT Core y mTLS.
 
 ## Referencia de funciones
 
 ### `esp32_iot_core.cpp › void setup()`
 
-Configuración inicial de periféricos, red Wi-Fi y canal seguro mTLS.
+Configuración inicial: monitor serie, LED, Wi-Fi y credenciales mTLS.
 
-Inicializa la comunicación Serie, activa el LED RGB integrado, conecta el ESP32-S3 a la
-red Wi-Fi en modo Estación (STA) e instala las credenciales mTLS (CA, Certificado y Clave Privada)
-en la pila de red antes de apuntar al endpoint de AWS IoT Core.
-
-*Devuelve:* Void.
+Pasos, en orden:
+1. Inicia el puerto serie y configura el LED RGB integrado.
+2. Conecta el ESP32-S3 a la red Wi-Fi en modo estación (STA) y espera a obtener IP.
+3. Carga en `net` las credenciales mTLS: la CA de Amazon para validar al servidor, y el
+certificado y la clave privada del Thing para identificarse ante AWS.
+4. Indica a `client` el endpoint y el puerto. La conexión no se abre aquí, sino en
+loop() mediante client.connect().
 
 ### `esp32_iot_core.cpp › void loop()`
 
-Bucle principal de ejecución.
+Bucle principal: mantiene la conexión MQTT y publica la temperatura cada 4 s.
 
-Gestiona de manera no bloqueante tres tareas esenciales:
-1. Mantenimiento y reconexión del socket MQTT.
-2. Temporización del apagado del LED RGB (después de 100 ms del envío).
-3. Muestra de temperatura interna y transmisión periódica de paquetes JSON cada 4 segundos.
+En cada vuelta:
+1. Si no hay conexión, client.connect() realiza el handshake TCP, el handshake mTLS y el
+CONNECT de MQTT. AWS comprueba el certificado y que la policy permita `iot:Connect`.
+Si falla, muestra client.state() y espera 2 s antes de reintentar.
+2. client.loop() procesa los paquetes entrantes y envía el PINGREQ del keep-alive.
+3. Apaga el LED cuando han pasado `LED_DURACION` ms desde que se encendió.
+4. Cada `interval` ms, controlado con millis(), lee la temperatura del SoC, monta el
+JSON y lo publica. Si la publicación se completa, enciende el LED en aqua
+(R:0, G:255, B:255).
 
-*Devuelve:* Void.
+El envío y el LED se temporizan con millis() para no bloquear el bucle, de modo que
+client.loop() se ejecuta continuamente.
 
 ### `esp32_mosquitto.cpp › void setup()`
 
-Configuración inicial de periféricos, conexión Wi-Fi y servidor Mosquitto TLS.
+Configuración inicial: monitor serie, LED, Wi-Fi y credenciales TLS.
 
-Inicializa la interfaz serie, configura el LED RGB integrado, establece la conexión
-Wi-Fi en modo Estación (STA) e instala únicamente el certificado `CA_CERT`
-para validar el servidor EC2 sobre el puerto 8883.
-
-*Devuelve:* void
+Pasos, en orden:
+1. Inicia el puerto serie y configura el LED RGB integrado.
+2. Conecta el ESP32-S3 a la red Wi-Fi en modo estación (STA) y espera a obtener IP.
+3. Carga en `net` el certificado de la CA (`CA_CERT`) para validar al broker.
+4. Indica a `client` la dirección y el puerto del broker. La conexión no se abre aquí,
+sino en loop() mediante client.connect().
 
 ### `esp32_mosquitto.cpp › void loop()`
 
-Bucle principal de ejecución del módulo Mosquitto TLS.
+Bucle principal: mantiene la conexión MQTT y publica la temperatura cada 4 s.
 
-Realiza tres tareas clave de forma no bloqueante:
-1. Gestión de la reconexión activa frente al broker Mosquitto en EC2 (puerto 8883).
-2. Control temporizado del apagado del LED RGB (tras 100 ms).
-3. Lectura de la temperatura interna del SoC y transmisión del paquete JSON con
-retroalimentación visual en **Color Naranja** (R:255, G:128, B:0).
+En cada vuelta:
+1. Si no hay conexión, client.connect() realiza el handshake TCP, el handshake TLS
+(con la validación del certificado) y el CONNECT de MQTT. Si falla, muestra
+client.state() y espera 2 s antes de reintentar.
+2. client.loop() procesa los paquetes entrantes y envía el PINGREQ del keep-alive.
+3. Apaga el LED cuando han pasado `LED_DURACION` ms desde que se encendió.
+4. Cada `interval` ms, controlado con millis(), lee la temperatura del SoC, monta el
+JSON y lo publica. Si la publicación se completa, enciende el LED en naranja
+(R:255, G:128, B:0).
 
-*Devuelve:* void
+El envío y el LED se temporizan con millis() para no bloquear el bucle, de modo que
+client.loop() se ejecuta continuamente.
 
 ## Variables y constantes
 
@@ -123,32 +140,44 @@ Contraseña de la red Wi-Fi.
 
 ### `esp32_iot_core.cpp › const char* BROKER_IP`
 
-Endpoint asignado en la consola de AWS IoT Core.
+Dirección del broker: endpoint de datos de AWS IoT Core para la cuenta y la región us-east-1.
+
+Es un nombre DNS, no una IP: se resuelve al conectar. El sufijo `-ats` indica que su
+certificado se valida con `AmazonRootCA1`.
 
 ### `esp32_iot_core.cpp › const int   BROKER_PORT`
 
-Puerto seguro oficial mTLS de AWS IoT Core (8883).
+Puerto estándar de MQTT sobre TLS (8883); en AWS IoT Core exige certificado de cliente.
 
 ### `esp32_iot_core.cpp › const char* CLIENT_ID`
 
-Identificador del cliente MQTT.
+Identificador del cliente MQTT. Debe ser único: AWS solo admite una sesión por ID.
 
 ### `esp32_iot_core.cpp › const char* TOPIC`
 
-Tema MQTT para la publicación de datos de telemetría.
+Topic MQTT en el que se publica la telemetría; la regla de IoT escucha este topic.
 
 ### `esp32_iot_core.cpp › const char* const CA_CERT`
 
-Certificado CA Raíz de Amazon (AmazonRootCA1.pem) en formato PEM string literal.
-Permite al ESP32 autenticar el servidor de AWS IoT Core.
+Certificado raíz de Amazon (`AmazonRootCA1.pem`) en formato PEM.
+
+Con él, el ESP32-S3 comprueba que el certificado del endpoint está firmado por Amazon
+Trust Services y emitido para `BROKER_IP`. Se declara como raw string literal `R"(...)"`
+para pegar el PEM tal cual.
 
 ### `esp32_iot_core.cpp › const char* const CLIENT_CERT`
 
-Certificado de cliente (xxx-certificate.pem.crt) emitido por AWS IoT Core.
+Certificado del dispositivo (`xxx-certificate.pem.crt`), emitido por AWS al crear el Thing.
+
+El ESP32-S3 lo presenta durante el handshake para identificarse ante AWS IoT Core. La
+policy asociada a este certificado define qué acciones MQTT puede realizar.
 
 ### `esp32_iot_core.cpp › const char* const CLIENT_KEY`
 
-Clave privada RSA del cliente (xxx-private.pem.key).
+Clave privada RSA del dispositivo (`xxx-private.pem.key`).
+
+Nunca se envía: el ESP32-S3 la usa para firmar el handshake (CertificateVerify) y
+demostrar que es el propietario de `CLIENT_CERT`.
 
 ### `esp32_iot_core.cpp › unsigned long lastSendTime`
 
@@ -172,11 +201,18 @@ Duración del encendido del LED RGB al publicar un paquete (ms).
 
 ### `esp32_iot_core.cpp › WiFiClientSecure net`
 
-Crea el túnel de seguridad TLS para la comunicación con el broker MQTT
+Canal TLS hacia el broker: socket TCP con TLS implementado con mbedTLS.
+
+Durante la conexión valida el certificado de AWS con `CA_CERT`, presenta `CLIENT_CERT`,
+firma el handshake con `CLIENT_KEY` y acuerda la clave de sesión; después cifra y descifra
+todos los paquetes MQTT que envía y recibe `client`.
 
 ### `esp32_iot_core.cpp › PubSubClient client(net)`
 
-Crea el cliente MQTT que se conectará al broker a través del túnel seguro TLS
+Cliente MQTT que construye los paquetes (CONNECT, PUBLISH, PINGREQ) y los envía a través de `net`.
+
+Recibe `net` por referencia en el constructor. PubSubClient trabaja con cualquier objeto
+de tipo `Client`, por lo que no sabe que el canal está cifrado.
 
 ### `esp32_mosquitto.cpp › const char* ssid`
 
@@ -188,24 +224,27 @@ Contraseña de la red Wi-Fi.
 
 ### `esp32_mosquitto.cpp › const char* BROKER_IP`
 
-Dirección IP pública o nombre DNS de la instancia Amazon EC2.
+Dirección del broker: IP elástica de la instancia EC2 donde corre Mosquitto.
 
 ### `esp32_mosquitto.cpp › const int BROKER_PORT`
 
-Puerto seguro TLS de Mosquitto (8883).
+Puerto estándar de MQTT sobre TLS (8883).
 
 ### `esp32_mosquitto.cpp › const char* CLIENT_ID`
 
-Identificador único del cliente MQTT para el broker Mosquitto.
+Identificador del cliente MQTT. Debe ser único: el broker solo admite una sesión por ID.
 
 ### `esp32_mosquitto.cpp › const char* TOPIC`
 
-Tópico MQTT para la publicación de datos hacia Mosquitto.
+Topic MQTT en el que se publica la telemetría.
 
 ### `esp32_mosquitto.cpp › const char* const CA_CERT`
 
-Certificado CA Raíz para validar la identidad de la instancia EC2 con Mosquitto.
-Permite cifrar el canal en el puerto 8883 sin requerir certificado de cliente en la placa.
+Certificado raíz de la CA propia (`IoT-Root-CA`, fichero `ca.crt`) en formato PEM.
+
+Con él, el ESP32-S3 comprueba que el certificado que presenta el broker está firmado
+por esta CA y emitido para `BROKER_IP`. Se declara como raw string literal `R"(...)"`
+para pegar el PEM tal cual, sin escapar caracteres ni saltos de línea.
 
 ### `esp32_mosquitto.cpp › unsigned long lastSendTime`
 
@@ -229,11 +268,17 @@ Duración del encendido del LED RGB al publicar un paquete (ms).
 
 ### `esp32_mosquitto.cpp › WiFiClientSecure net`
 
-Crea el túnel de seguridad TLS para la comunicación con el broker MQTT
+Canal TLS hacia el broker: socket TCP con TLS implementado con mbedTLS.
+
+Durante la conexión valida el certificado del servidor con `CA_CERT` y acuerda la clave
+de sesión; después cifra y descifra todos los paquetes MQTT que envía y recibe `client`.
 
 ### `esp32_mosquitto.cpp › PubSubClient client(net)`
 
-Crea el cliente MQTT que se conectará al broker a través del túnel seguro TLS
+Cliente MQTT que construye los paquetes (CONNECT, PUBLISH, PINGREQ) y los envía a través de `net`.
+
+Recibe `net` por referencia en el constructor. PubSubClient trabaja con cualquier objeto
+de tipo `Client`, por lo que no sabe que el canal está cifrado.
 
 ---
 *Documentación generada a partir de los comentarios Doxygen del código fuente.*

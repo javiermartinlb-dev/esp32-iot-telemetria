@@ -1,14 +1,24 @@
 /**
  * @file esp32_mosquitto.cpp
- * @brief Cliente MQTT TLS para la integración con broker Mosquitto en Amazon EC2.
+ * @brief Cliente MQTT sobre TLS que publica la temperatura del ESP32-S3 en un broker Mosquitto en Amazon EC2.
  * @author Javier Martín Labari
  * @date 2026
- * 
- * @details Este módulo establece un canal seguro cifrado TLS sobre el puerto 8883 contra un broker 
- *          Mosquitto alojado en una instancia EC2 de AWS. A diferencia de la autenticación mutua (mTLS) 
- *          empleada en AWS IoT Core, esta implementación realiza cifrado y verificación unilateral 
- *          del servidor mediante el certificado de Autoridad Certificadora (`CA_CERT`), 
- *          prescindiendo del envío de certificados de cliente desde el ESP32-S3.
+ *
+ * @details Establece un canal TLS sobre el puerto 8883 con el broker Mosquitto alojado en una
+ *          instancia EC2 y publica cada 4 s la temperatura interna del SoC en el topic
+ *          `esp32/mosquitto`, en formato JSON.
+ *
+ *          La seguridad es TLS con autenticación del servidor: el ESP32-S3 valida el certificado
+ *          del broker con la CA propia (`CA_CERT`) y todo el tráfico MQTT viaja cifrado. A diferencia
+ *          del entorno de AWS IoT Core (mTLS), la placa no presenta certificado de cliente.
+ *
+ *          Cada publicación correcta se indica con un pulso de 100 ms del LED RGB en color naranja.
+ *
+ * @note Para que la validación del servidor funcione, el certificado `server.crt` de Mosquitto
+ *       debe incluir la IP elástica de la EC2 (`x.x.x.x`) en su extensión
+ *       Subject Alternative Name (SAN).
+ *
+ * @see esp32_iot_core.cpp para el entorno equivalente con AWS IoT Core y mTLS.
  */
 
 #include <WiFi.h>
@@ -29,21 +39,24 @@ const char* password = WIFI_PASSWORD;
 
 // --- 2. CONFIGURACIÓN ENTORNO MOSQUITTO (EC2) ------------------------------------------------------
 
-/** @brief Dirección IP pública o nombre DNS de la instancia Amazon EC2. */
+/** @brief Dirección del broker: IP elástica de la instancia EC2 donde corre Mosquitto. */
 const char* BROKER_IP = MOSQUITTO_HOST;
 
-/** @brief Puerto seguro TLS de Mosquitto (8883). */
+/** @brief Puerto estándar de MQTT sobre TLS (8883). */
 const int BROKER_PORT = 8883;
 
-/** @brief Identificador único del cliente MQTT para el broker Mosquitto. */
+/** @brief Identificador del cliente MQTT. Debe ser único: el broker solo admite una sesión por ID. */
 const char* CLIENT_ID = "ESP32_Mosquitto";
 
-/** @brief Tópico MQTT para la publicación de datos hacia Mosquitto. */
+/** @brief Topic MQTT en el que se publica la telemetría. */
 const char* TOPIC = "esp32/mosquitto";
 
-/** 
- * @brief Certificado CA Raíz para validar la identidad de la instancia EC2 con Mosquitto.
- * Permite cifrar el canal en el puerto 8883 sin requerir certificado de cliente en la placa.
+/**
+ * @brief Certificado raíz de la CA propia (`IoT-Root-CA`, fichero `ca.crt`) en formato PEM.
+ *
+ * @details Con él, el ESP32-S3 comprueba que el certificado que presenta el broker está firmado
+ *          por esta CA y emitido para `BROKER_IP`. Se declara como raw string literal `R"(...)"`
+ *          para pegar el PEM tal cual, sin escapar caracteres ni saltos de línea.
  */
 const char* const CA_CERT = MOSQUITTO_CA_CERT;
 
@@ -65,22 +78,33 @@ unsigned long ledTiempoInicio = 0;
 /** @brief Duración del encendido del LED RGB al publicar un paquete (ms). */
 const unsigned long LED_DURACION = 100;
 
-/** @brief Crea el túnel de seguridad TLS para la comunicación con el broker MQTT */
+/**
+ * @brief Canal TLS hacia el broker: socket TCP con TLS implementado con mbedTLS.
+ *
+ * @details Durante la conexión valida el certificado del servidor con `CA_CERT` y acuerda la clave
+ *          de sesión; después cifra y descifra todos los paquetes MQTT que envía y recibe `client`.
+ */
 WiFiClientSecure net;
 
-/** @brief Crea el cliente MQTT que se conectará al broker a través del túnel seguro TLS */
+/**
+ * @brief Cliente MQTT que construye los paquetes (CONNECT, PUBLISH, PINGREQ) y los envía a través de `net`.
+ *
+ * @details Recibe `net` por referencia en el constructor. PubSubClient trabaja con cualquier objeto
+ *          de tipo `Client`, por lo que no sabe que el canal está cifrado.
+ */
 PubSubClient client(net);
-
 
 // --- 4. SETUP ----------------------------------------------------------------------------
 
 /**
- * @brief Configuración inicial de periféricos, conexión Wi-Fi y servidor Mosquitto TLS.
- * 
- * @details Inicializa la interfaz serie, configura el LED RGB integrado, establece la conexión 
- *          Wi-Fi en modo Estación (STA) e instala únicamente el certificado `CA_CERT` 
- *          para validar el servidor EC2 sobre el puerto 8883.
- * @return void
+ * @brief Configuración inicial: monitor serie, LED, Wi-Fi y credenciales TLS.
+ *
+ * @details Pasos, en orden:
+ *          1. Inicia el puerto serie y configura el LED RGB integrado.
+ *          2. Conecta el ESP32-S3 a la red Wi-Fi en modo estación (STA) y espera a obtener IP.
+ *          3. Carga en `net` el certificado de la CA (`CA_CERT`) para validar al broker.
+ *          4. Indica a `client` la dirección y el puerto del broker. La conexión no se abre aquí,
+ *             sino en loop() mediante client.connect().
  */
 void setup() {
     Serial.begin(115200);
@@ -100,9 +124,7 @@ void setup() {
     }
     Serial.println("\n[WiFi] ¡Conectado! IP Placa: " + WiFi.localIP().toString());
 
-    // Carga exclusiva del certificado CA (autenticación y cifrado unilateral TLS sobre puerto 8883).
-    // La placa solo acepta el broker si su certificado está firmado por esta CA y si su CN/SAN
-    // coincide con BROKER_IP. Sin certificados de cliente: la diferencia frente al mTLS de AWS IoT Core.
+    // Carga exclusiva del certificado CA (autenticación y cifrado unilateral TLS sobre puerto 8883)
     net.setCACert(CA_CERT);
 
     // Configuración del servidor Mosquitto (IP EC2 y puerto 8883 TLS)
@@ -113,14 +135,20 @@ void setup() {
 // --- 5. LOOP ----------------------------------------------------------------------------
 
 /**
- * @brief Bucle principal de ejecución del módulo Mosquitto TLS.
- * 
- * @details Realiza tres tareas clave de forma no bloqueante:
- *          1. Gestión de la reconexión activa frente al broker Mosquitto en EC2 (puerto 8883).
- *          2. Control temporizado del apagado del LED RGB (tras 100 ms).
- *          3. Lectura de la temperatura interna del SoC y transmisión del paquete JSON con 
- *             retroalimentación visual en **Color Naranja** (R:255, G:128, B:0).
- * @return void
+ * @brief Bucle principal: mantiene la conexión MQTT y publica la temperatura cada 4 s.
+ *
+ * @details En cada vuelta:
+ *          1. Si no hay conexión, client.connect() realiza el handshake TCP, el handshake TLS
+ *             (con la validación del certificado) y el CONNECT de MQTT. Si falla, muestra
+ *             client.state() y espera 2 s antes de reintentar.
+ *          2. client.loop() procesa los paquetes entrantes y envía el PINGREQ del keep-alive.
+ *          3. Apaga el LED cuando han pasado `LED_DURACION` ms desde que se encendió.
+ *          4. Cada `interval` ms, controlado con millis(), lee la temperatura del SoC, monta el
+ *             JSON y lo publica. Si la publicación se completa, enciende el LED en naranja
+ *             (R:255, G:128, B:0).
+ *
+ *          El envío y el LED se temporizan con millis() para no bloquear el bucle, de modo que
+ *          client.loop() se ejecuta continuamente.
  */
 void loop() {
     // 1. Reconexión y mantenimiento del socket MQTT seguro con Mosquitto
@@ -130,13 +158,6 @@ void loop() {
             Serial.println(" ¡Conectado!");
         } else {
             Serial.println(" Error (" + String(client.state()) + "), reintentando en 2s...");
-
-            // Diagnóstico TLS: indica si el fallo viene de la verificación del certificado del servidor
-            char tlsError[128];
-            int codigoTLS = net.lastError(tlsError, sizeof(tlsError));
-            if (codigoTLS != 0) {
-                Serial.printf("[TLS] Error %d: %s\n", codigoTLS, tlsError);
-            }
             delay(2000);
             return;
         }
@@ -166,7 +187,8 @@ void loop() {
         Serial.print(" [" + String(TOPIC) + "] -> ");
         Serial.println(payload);
 
-        // Envío del paquete al broker Mosquitto
+        // Envío del paquete al broker Mosquitto. publish() devuelve true si el paquete se ha
+        // escrito en el canal TLS (con QoS 0 el broker no envía confirmación).
         if (client.publish(TOPIC, payload.c_str())) {
             // Encendido del LED RGB en color Naranja (R: 255, G: 128, B: 0)
             rgbLedWrite(RGB_BUILTIN, 255, 128, 0);
