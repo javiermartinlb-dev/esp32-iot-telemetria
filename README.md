@@ -13,7 +13,7 @@ flowchart LR
     IOT --> L[AWS Lambda]
     L --> DB[(DynamoDB)]
     L --> SNS[Alertas SNS por email]
-    ESP -. Edge AI: solo el resultado .-> IOT
+    ESP -.->|"Edge AI: solo el resultado"| IOT
     L --> IDB[(InfluxDB Cloud)]
 ```
 
