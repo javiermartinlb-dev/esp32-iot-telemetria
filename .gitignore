@@ -1,6 +1,11 @@
 # PlatformIO
 .pio/
 .vscode/
+.cache/
+compile_commands.json
+# Python
+__pycache__/
+.ipynb_checkpoints/
 # Credenciales: nunca subir
 secrets.h
 *.pem
