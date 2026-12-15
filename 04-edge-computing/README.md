@@ -13,7 +13,7 @@ flowchart LR
     IOT --> L[AWS Lambda]
     L --> DB[(InfluxDB Cloud)]
     L --> SNS[Alertas SNS por email]
-    PC["PC · TensorFlow / Keras<br/>entrenamiento + cuantización Int8"] -. model_data.h .-> I
+    PC["PC · TensorFlow / Keras<br/>entrenamiento + cuantización Int8"] -.->|"model_data.h"| I
 ```
 
 ## Cómo funciona
